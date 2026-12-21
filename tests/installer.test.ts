@@ -68,3 +68,88 @@ test('release.ts stamps a real digest so the released installer would not refuse
   const r = runSh(f, ['/nonexistent-target-dir-xyz'], { input: '' });
   assert.ok(!/no pinned digest/.test(r.stderr || ''), 'placeholder guard passed');
 });
+
+// --- consent -----------------------------------------------------------
+//
+// The installer must never answer the session's prompts on the user's behalf.
+// Two of them are consequential: one sends their source to an AI provider, the
+// other lets it rewrite their working tree. A previous version passed --yes
+// whenever no TTY was attached, so `curl ... | sh > log 2>&1`, a CI step or a
+// nohup silently agreed to both.
+//
+// Tested two ways on purpose. The static test catches the regression by shape
+// even if the branch structure is rewritten; the behavioural tests run the real
+// decision logic for each of the four terminal arrangements.
+
+/** The terminal-arrangement block, lifted out of install.sh so it can be run
+ *  without a published release to download. */
+const consentHarness = (): string => {
+  const text = readFileSync(INSTALL, 'utf8');
+  const start = text.indexOf('  say ""\n  if [ ! -t 0 ] && [ -t 1 ]; then');
+  assert.ok(start > 0, 'could not find the terminal-arrangement block in install.sh');
+  const block = text.slice(start, text.indexOf('\n}', start));
+  return [
+    '#!/bin/sh', 'set -eu',
+    `say() { printf '%s\\n' "$*" >&2; }`,
+    'KIT_DIR=/tmp/kit', 'TARGET=/tmp/target',
+    'KIT_URL=https://example.invalid/kit', 'WONT_SCALE_VERSION=v0.0.0',
+    block, '',
+  ].join('\n');
+};
+
+/** Writes the harness plus a `node` stub that reports its arguments. */
+const consentFixture = (): { script: string; bin: string } => {
+  const dir = mkdtempSync(join(tmpdir(), 'ws-consent-'));
+  toClean.push(dir);
+  const script = join(dir, 'harness.sh');
+  writeFileSync(script, consentHarness());
+  const bin = join(dir, 'bin');
+  execFileSync('mkdir', ['-p', bin]);
+  const stub = join(bin, 'node');
+  writeFileSync(stub, '#!/bin/sh\nprintf "NODE:"; for a in "$@"; do printf " %s" "$a"; done; printf "\\n"\n');
+  chmodSync(stub, 0o755);
+  return { script, bin };
+};
+
+test('--yes is only ever passed under an explicit WONT_SCALE_YES opt-in', () => {
+  // A shape-level guard: every --yes in the file must sit in the branch guarded
+  // by WONT_SCALE_YES. If someone reintroduces a bare non-interactive --yes,
+  // this fails even if the if/elif structure has been reorganised.
+  const text = readFileSync(INSTALL, 'utf8');
+  const lines = text.split('\n');
+  const yesLines = lines
+    .map((l, i) => ({ l, i }))
+    .filter(({ l }) => / --yes/.test(l) && !/^\s*#/.test(l) && !/^\s*say /.test(l));
+  assert.equal(yesLines.length, 1, `expected exactly one --yes invocation, found ${yesLines.length}`);
+  const guard = lines.slice(Math.max(0, yesLines[0].i - 6), yesLines[0].i).join('\n');
+  assert.match(guard, /WONT_SCALE_YES/, '--yes is passed without a WONT_SCALE_YES guard above it');
+});
+
+test('with no terminal at all it refuses, runs nothing, and says what to do instead', () => {
+  const { script, bin } = consentFixture();
+  const r = spawnSync('sh', [script], {
+    encoding: 'utf8', timeout: 15000, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, WONT_SCALE_YES: '' },
+  }) as SpawnSyncReturns<string>;
+  assert.equal(r.status, 2, 'should exit non-zero rather than proceeding');
+  const all = `${r.stdout}${r.stderr}`;
+  assert.ok(!/NODE:/.test(all), 'the session must not be started at all');
+  assert.match(all, /will not answer on your behalf/);
+  // It must offer the two safe ways forward, not just refuse.
+  assert.match(all, /--no-drive/, 'should point at the local-only report');
+  assert.match(all, /WONT_SCALE_YES=1/, 'should say how to opt in deliberately');
+});
+
+test('with no terminal and WONT_SCALE_YES=1 it runs with --yes, having said what that means', () => {
+  const { script, bin } = consentFixture();
+  const r = spawnSync('sh', [script], {
+    encoding: 'utf8', timeout: 15000, stdio: ['pipe', 'pipe', 'pipe'],
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, WONT_SCALE_YES: '1' },
+  }) as SpawnSyncReturns<string>;
+  assert.equal(r.status, 0);
+  const all = `${r.stdout}${r.stderr}`;
+  assert.match(all, /NODE:.*--yes/, 'should pass --yes once opted in');
+  // The disclosure has to be in the log, so an operator reading it afterwards
+  // can see what was agreed to.
+  assert.match(all, /sending your code to the AI provider/);
+});

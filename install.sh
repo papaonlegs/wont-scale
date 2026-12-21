@@ -100,14 +100,44 @@ main() {
   fi
 
   # Interactive under a pipe: curl | sh consumes stdin, so re-attach the terminal
-  # for the session's prompts (rustup pattern). No TTY at all -> require --yes.
+  # for the session's prompts (the rustup pattern).
+  #
+  # With no terminal at all this installer will NOT answer for you. The session's
+  # prompts are not formalities: one of them consents to sending your source to
+  # an AI provider, and another lets that provider rewrite your working tree.
+  # Passing --yes on your behalf would mean a plain `curl ... | sh > log 2>&1`,
+  # a CI step, or a nohup silently agreeing to both. Consent you did not give is
+  # not consent, so this stops and tells you how to give it deliberately.
   say ""
   if [ ! -t 0 ] && [ -t 1 ]; then
     exec node "$KIT_DIR/dist/audit-session.js" --target "$TARGET" < /dev/tty
-  elif [ ! -t 0 ] && [ ! -t 1 ]; then
+  elif [ -t 0 ]; then
+    exec node "$KIT_DIR/dist/audit-session.js" --target "$TARGET"
+  elif [ "${WONT_SCALE_YES:-}" = "1" ]; then
+    # A deliberate opt-in for automation. Set by you, in your pipeline, where
+    # you can read what it means --- not inferred from the shape of your shell.
+    say "WONT_SCALE_YES=1 is set: running non-interactively with every prompt"
+    say "pre-answered yes. That includes sending your code to the AI provider"
+    say "you have a CLI for, and letting it modify this working tree."
     exec node "$KIT_DIR/dist/audit-session.js" --target "$TARGET" --yes
   else
-    exec node "$KIT_DIR/dist/audit-session.js" --target "$TARGET"
+    say "No terminal is attached, so the session cannot ask you anything, and"
+    say "this installer will not answer on your behalf."
+    say ""
+    say "The prompts matter. One of them sends your source code to whichever AI"
+    say "provider you have a CLI for. Another lets it edit your working tree."
+    say ""
+    say "Pick one:"
+    say ""
+    say "  # Answer them yourself (works under curl | sh, re-attaches your terminal):"
+    say "  sh -c \"\$(curl -fsSL $KIT_URL/releases/download/$WONT_SCALE_VERSION/install.sh)\""
+    say ""
+    say "  # The local mechanical report only --- sends nothing, asks nothing:"
+    say "  node $KIT_DIR/dist/audit-session.js --target \"$TARGET\" --no-drive"
+    say ""
+    say "  # Unattended, having decided you are happy with the above:"
+    say "  WONT_SCALE_YES=1 <your command>"
+    exit 2
   fi
 }
 
