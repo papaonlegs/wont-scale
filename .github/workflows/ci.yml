@@ -1,0 +1,109 @@
+# CI for the audit kit.
+#
+# This repository is PUBLIC and accepts pull requests from anyone, so until now
+# every merge rested on someone running the suite locally and saying so. That is
+# exactly the arrangement the kit's own reason-10 module calls a bus factor.
+#
+# Fork-PR safety: the trigger is `pull_request`, never `pull_request_target`, so
+# a fork's code runs with a read-only token and no access to repository secrets.
+# This repo has no Actions secrets at all, and nothing here needs one.
+
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # The suite runs the TypeScript sources directly via type stripping, which
+  # needs a recent Node. This is the same version release.yml builds with.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - run: node --version
+
+      - run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      # Everything the audit says is generated from the ten modules. If a module
+      # changed and the committed aggregates were not regenerated, `--all`
+      # rewrites them and the tree goes dirty — which is the failure.
+      - name: No taxonomy drift
+        run: |
+          set -euo pipefail
+          node scripts/assemble.ts --all
+          if ! git diff --quiet; then
+            echo "::error::committed aggregates are stale — run 'node scripts/assemble.ts --all' and commit the result"
+            git diff --stat
+            exit 1
+          fi
+
+  # package.json claims `engines: node >=18`, and install.sh execs the COMPILED
+  # dist/, not the sources — so 18 is the version a reader actually needs. That
+  # claim is only true if someone checks it, on the artifact readers get.
+  reader-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build with the version the release uses
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci && npm run build
+
+      - name: Run the built entry point on the oldest supported Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "18"
+      - run: |
+          set -euo pipefail
+          node --version
+          target="$(mktemp -d)"
+          printf '{"name":"ci-smoke","version":"1.0.0"}' > "$target/package.json"
+          git -C "$target" init -q .
+          git -C "$target" -c user.email=ci@example.invalid -c user.name=ci commit -q --allow-empty -m init
+          # --no-drive keeps it to the mechanical pass: no AI CLI, no network.
+          # --yes is safe here because the target is a throwaway the job created.
+          node dist/audit-session.js --target "$target" --no-drive --no-fix --yes --json > out.json
+          node -e '
+            const r = JSON.parse(require("fs").readFileSync("out.json", "utf8"));
+            if (!Array.isArray(r.findings) || r.findings.length !== 10) {
+              throw new Error("expected ten findings, got " + JSON.stringify(r.findings && r.findings.length));
+            }
+            console.log("ten findings on Node " + process.versions.node);
+          '
+
+  shell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shellcheck the installer
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+          shellcheck --version | sed -n 2p
+          shellcheck install.sh
