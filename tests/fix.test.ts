@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { selectTractable, applyFix, revertTo } from '../scripts/lib/fix.ts';
 import { REASONS } from '../scripts/lib/findings-schema.ts';
@@ -81,24 +81,56 @@ test('the write canary refuses the drive when it escapes the target', async () =
   assert.equal(driven, false, 'drive never ran');
 });
 
-test('a dirty tree isolates the reader work; revert preserves it (no data loss)', async () => {
+test('a dirty tree is refused, and the reader\'s work is left exactly as it was', async () => {
+  // This used to isolate the reader's work by running `git add -A` and
+  // committing it. That swept in everything untracked and not gitignored --- a
+  // local .env among them --- and put it in their history under their name. On
+  // someone else's codebase that is a credential leak caused by the audit tool,
+  // so a fix now requires a clean tree and declines to decide for them.
   const r = repo();
   write(r, 'src/a.js', 'original');
   initGit(r);
-  // reader has uncommitted work + an untracked file
+  const headBefore = git(r, 'rev-parse', 'HEAD');
+
+  // The reader's uncommitted work, including a secret they never tracked.
   writeFileSync(join(r, 'src', 'a.js'), 'my work in progress');
   writeFileSync(join(r, 'src', 'notes.txt'), 'important notes');
+  writeFileSync(join(r, '.env'), 'DATABASE_URL=postgres://admin:hunter2@prod/db\n');
+
   const drive = async (_p: string, root: string) => writeFileSync(join(root, 'src', 'b.js'), 'the fix');
   const res = await applyFix({ root: r, finding: F(6, 'high'), prompt: 'fix', drive });
-  assert.equal(res.applied, true);
-  assert.ok(res.isolatedWip, 'the reader work was isolated');
-  // now revert the fix
-  revertTo(r, res.revert!.sha);
-  // the reader work survives: the isolated commit still holds a.js edit + notes.txt
-  assert.equal(git(r, 'show', 'HEAD:src/a.js'), 'my work in progress');
-  assert.equal(git(r, 'show', 'HEAD:src/notes.txt'), 'important notes');
-  // and the fix is gone
-  assert.equal(git(r, 'status', '--porcelain'), '');
+
+  assert.equal(res.applied, false, 'a fix must not be applied to a dirty tree');
+  assert.match(String(res.refusedReason), /uncommitted changes/);
+  assert.match(String(res.refusedReason), /will not commit your work for you/);
+
+  // Nothing was committed, and nothing was staged.
+  assert.equal(git(r, 'rev-parse', 'HEAD'), headBefore, 'HEAD must not move');
+  assert.equal(git(r, 'diff', '--cached', '--name-only'), '', 'nothing may be staged');
+
+  // Above all: the secret is still untracked.
+  const tracked = git(r, 'ls-files').split('\n');
+  assert.ok(!tracked.includes('.env'), '.env must never become tracked');
+  assert.ok(!tracked.includes('src/notes.txt'), 'untracked work must stay untracked');
+
+  // And their edit is still in the working tree, untouched.
+  assert.equal(readFileSync(join(r, 'src', 'a.js'), 'utf8'), 'my work in progress');
+});
+
+test('a fix in a subdirectory of a repository is refused, because reverting is repo-wide', async () => {
+  // `git reset --hard` and `git clean -fd` act on the whole repository however
+  // they are invoked, so a fix applied to one package of a monorepo would be
+  // reverted across every other package too --- code this audit never read.
+  const r = repo();
+  write(r, 'packages/app/src/a.js', 'x');
+  write(r, 'packages/app/package.json', '{"name":"app"}');
+  initGit(r);
+  const sub = join(r, 'packages', 'app');
+  const drive = async (_p: string, root: string) => writeFileSync(join(root, 'src', 'a.js'), 'fixed');
+  const res = await applyFix({ root: sub, finding: F(6, 'high'), prompt: 'fix', drive });
+  assert.equal(res.applied, false);
+  assert.match(String(res.refusedReason), /subdirectory of a git repository/);
+  assert.match(String(res.refusedReason), /repository root/);
 });
 
 test('a fix writing an unexpected out-of-diff path trips containment', async () => {
