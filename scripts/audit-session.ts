@@ -203,9 +203,14 @@ async function main(): Promise<void> {
     findings = runMechanical(target);
   }
 
+  // The report is written AFTER the fix step, not before it.
+  //
+  // Writing it here used to dirty the working tree before `safeState` looked at
+  // it, so a repository that was clean when the audit started was `committed-dirty`
+  // by the time the fix ran --- which made the dirty-tree path the normal one
+  // rather than the exception. The fix step requires a clean tree, so the tool
+  // must not be the thing that dirties it.
   const reportPath = join(target, 'WONT-SCALE-REPORT.md');
-  writeFileSync(reportPath, renderReport(findings, { project: target.split('/').pop(), date: localDate() }));
-  say(`\nReport written: ${reportPath}`);
 
   // The floor (R7/R10): offer one consented fix when a driveable agent is present.
   let fixResult: FixResult | null = null;
@@ -231,9 +236,6 @@ async function main(): Promise<void> {
             say('Reverted.');
             fixResult.kept = false;
           } else { fixResult.kept = true; say(`Kept. To undo later: ${fixResult.revert!.command}`); }
-          // Re-render the report with the applied note + durable revert block (KTD9).
-          writeFileSync(reportPath, renderReport(findings, { project: target.split('/').pop(),
-            date: localDate(), revert: fixResult.kept ? fixResult.revert! : null }));
         } else if (fixResult.contained === false) {
           say('The fix escaped its bounds and was reverted — nothing changed. See the report.');
         } else {
@@ -245,6 +247,21 @@ async function main(): Promise<void> {
     }
   }
 
+  // One write, now that the fix step has had its clean tree.
+  try {
+    writeFileSync(reportPath, renderReport(findings, { project: target.split('/').pop(), date: localDate(),
+      revert: fixResult && fixResult.kept ? fixResult.revert! : null }));
+    say(`\nReport written: ${reportPath}`);
+  } catch (e: unknown) {
+    // A read-only checkout or a directory the user does not own. The findings are
+    // the product, so print them rather than losing them to a failed write.
+    const err = e as { message?: string };
+    say(`\nCould not write ${reportPath}: ${String(err.message || e)}`);
+    say('Printing the report instead so the run is not wasted:\n');
+    process.stdout.write(renderReport(findings, { project: target.split('/').pop(), date: localDate(),
+      revert: fixResult && fixResult.kept ? fixResult.revert! : null }) + '\n');
+  }
+
   if (flags.json) process.stdout.write(JSON.stringify({ target, findings, report: reportPath,
     fix: fixResult ? { applied: fixResult.applied, kept: fixResult.kept ?? null } : null }, null, 2) + '\n');
 
@@ -252,4 +269,10 @@ async function main(): Promise<void> {
   finish(0);
 }
 
-main().catch((e: any) => { process.stderr.write(String(e && e.stack || e) + '\n'); process.exit(1); });
+main().catch((e: any) => {
+  // A message, not a stack. A client reading a Node trace learns nothing and
+  // concludes the tool is broken; WONT_SCALE_DEBUG=1 gets the trace back.
+  const detail = process.env.WONT_SCALE_DEBUG === '1' ? String(e && e.stack || e) : String((e && e.message) || e);
+  process.stderr.write(detail + '\n');
+  process.exit(1);
+});

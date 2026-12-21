@@ -99,17 +99,41 @@ export async function applyFix({ root, finding, prompt, drive, canaryProbe = nul
 
   const originalSha = state.headSha || git(root, ['rev-parse', 'HEAD']).out;
 
-  // KTD5: never destroy the reader's uncommitted work. On a dirty tree, isolate
-  // their work in a commit first (offered, not a silent stash) so the fix lands
-  // on a clean base and reverting removes only the fix, leaving their work intact.
-  let baseSha = originalSha;
-  let isolatedWip: IsolatedWip | null = null;
+  // The revert path is `git reset --hard` plus `git clean -fd`, and both are
+  // repo-wide however they are invoked. If the target is a subdirectory of a
+  // larger repo they would reach code this audit never looked at, so refuse
+  // rather than reach outside what the reader pointed at.
+  const prefix = git(root, ['rev-parse', '--show-prefix']).out;
+  if (prefix) {
+    return {
+      applied: false,
+      refusedReason:
+        `the target is a subdirectory of a git repository (${prefix.replace(/\/$/, '')}); ` +
+        'reverting a fix resets the whole repository, so run the fix from the repository root instead',
+      state: state.state,
+    };
+  }
+
+  // KTD5, restated: never touch the reader's uncommitted work at all.
+  //
+  // This used to run `git add -A` and commit on a dirty tree, to give the fix a
+  // clean base. That swept in everything untracked and not gitignored --- a local
+  // `.env` among them --- and committed it to the reader's history under their
+  // name, with the restore command printed nowhere. On someone else's codebase
+  // that is a credential leak caused by the audit tool.
+  //
+  // A fix now requires a clean tree. The reader's work is theirs to commit or
+  // stash; this will not decide for them.
+  const baseSha = originalSha;
+  const isolatedWip: IsolatedWip | null = null;
   if (state.state === 'committed-dirty') {
-    git(root, ['add', '-A']);
-    const c = git(root, ['commit', '-m', 'wont-scale: your work in progress, isolated before the audit fix']);
-    if (!c.ok) return { applied: false, refusedReason: 'could not isolate your uncommitted changes before the fix; commit or stash them and re-run', state: state.state };
-    baseSha = git(root, ['rev-parse', 'HEAD']).out;
-    isolatedWip = { sha: baseSha, restoreCommand: `git -C . reset --soft ${originalSha}` };
+    return {
+      applied: false,
+      refusedReason:
+        'the working tree has uncommitted changes. Commit or stash them and re-run — ' +
+        'this will not commit your work for you, so that reverting the fix can never touch it',
+      state: state.state,
+    };
   }
 
   const before = manifest(root);
@@ -119,8 +143,12 @@ export async function applyFix({ root, finding, prompt, drive, canaryProbe = nul
   // Only files git now sees changed are "expected"; the WIP is already committed,
   // so anything else the manifest surfaces is scrutinised. Use bare-path commands
   // (not porcelain, whose leading status space the git() wrapper trims away).
-  const tracked = git(root, ['diff', '--name-only', 'HEAD']).out.split('\n').filter(Boolean);
-  const untracked = git(root, ['ls-files', '--others', '--exclude-standard']).out.split('\n').filter(Boolean);
+  // --relative, because git reports paths from the repository root while the
+  // manifest keys them from the target. Without it the two sets never intersect
+  // in a subdirectory, every real edit reads as "unexpected", and a correct fix
+  // is reverted and reported as the agent escaping its sandbox.
+  const tracked = git(root, ['diff', '--name-only', '--relative', 'HEAD']).out.split('\n').filter(Boolean);
+  const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '--relative']).out.split('\n').filter(Boolean);
   const gitChanged = [...tracked, ...untracked];
   const diff = containmentDiff(before, after, { expected: gitChanged });
 
