@@ -200,7 +200,16 @@ async function main(): Promise<void> {
       onProgress: (n: number, s: string) => say(`  reason ${n}: ${s}`) });
   } else {
     say('No driveable AI CLI — running the mechanical checks (a report, not the full audit).');
-    findings = runMechanical(target);
+    // Every clean degrades to not-verified. A mechanical "clean" is only "a
+    // shallow static check found nothing", which mechanical.ts says in its own
+    // header --- and the README promises "a check that couldn't run is reported
+    // as 'not verified', never as a pass". That promise held on the driven path,
+    // where a failed drive degrades, and was broken here, where the report said
+    // "Verified clean --- checked, found sound" over a handful of greps.
+    const why = flags.noDrive
+      ? 'the AI audit was skipped with --no-drive'
+      : 'no AI CLI was available to drive the audit';
+    findings = runMechanical(target).map((f) => degradeToMechanical(f, why));
   }
 
   // The report is written AFTER the fix step, not before it.

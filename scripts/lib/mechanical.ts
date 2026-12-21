@@ -22,6 +22,12 @@ import type { Finding } from './findings-schema.ts';
 const CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|rb|go|java|php)$/;
 /** Test, spec, mock and fixture paths — excluded from the hardcoded-secret scan. */
 const TEST_PATH = /(^|\/)(__tests__|__mocks__|test|tests|spec|fixtures?)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$/;
+
+/** Paths whose contents reach a browser. A privileged key here is a real defect;
+ *  the same identifier in a server-only module is correct use, not a finding.
+ *  Deliberately excludes `app/api`, `pages/api` and anything under `server/`. */
+const CLIENT_PATH =
+  /(^|\/)(components|client)(\/|$)|(^|\/)(app|pages|src)\/(?!api\/|server\/)/i;
 const SKIP_DIR = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'vendor', '__pycache__', 'coverage']);
 
 /** One pre-walked source file: its path relative to the audited root, and its text. */
@@ -79,7 +85,13 @@ const DETECTORS: Record<number, Detector> = {
     const production = files.filter((f) => !TEST_PATH.test(f.rel));
     const secrets = grepFiles(production, /(jwt|token|secret|apikey|api_key)\s*[:=]\s*['"][A-Za-z0-9_\-]{16,}['"]/i);
     if (secrets.length) return finding(3, 'finding', secrets);
-    const noExpiry = grepFiles(files, /jwt\.sign\([^)]*\)/i);
+    // A jwt.sign call with no expiry. The negative lookahead is the whole point:
+    // the finding is about tokens that never expire, so flagging every jwt.sign
+    // call --- including correct ones with expiresIn --- reports working code as
+    // critically broken, which costs more credibility than the check earns.
+    // `production` rather than `files`, for the same reason the secret scan above
+    // uses it: a test fixture signing a token is not a defect.
+    const noExpiry = grepFiles(production, /jwt\.sign\((?![^)]*\b(?:expiresIn|exp|expires_in|notAfter)\b)[^)]*\)/i);
     if (noExpiry.length) return finding(3, 'finding', noExpiry);
     return finding(3, 'clean', []);
   },
@@ -87,10 +99,23 @@ const DETECTORS: Record<number, Detector> = {
     return finding(4, 'not-verified', [], 'RLS enforcement needs a live database connection; run the AI audit or the SQL checks in the module');
   },
   5(files) { // trust boundary — privileged keys in client-exposed vars
-    const all = [
-      ...grepFiles(files, /NEXT_PUBLIC_[A-Z_]*(SERVICE|SECRET|ADMIN|PRIVATE)/),
-      ...grepFiles(files, /service[_-]?role[_-]?key/i),
-    ];
+    // The finding is "a privileged key is reachable from the browser". Matching
+    // `service_role_key` as a bare identifier flags its canonical CORRECT use ---
+    // a server-only module reading process.env.SUPABASE_SERVICE_ROLE_KEY --- so
+    // every Supabase app that uses the key properly got a critical finding.
+    //
+    // Two things are genuinely wrong, and only these are flagged: a privileged
+    // name exposed through a public env prefix, which ships to the browser by
+    // definition; and a privileged key referenced from client-reachable code.
+    const exposedByPrefix = grepFiles(
+      files,
+      /\b(?:NEXT_PUBLIC|VITE|REACT_APP|PUBLIC|EXPO_PUBLIC|NUXT_PUBLIC)_[A-Z_]*(?:SERVICE[_-]?ROLE|SERVICE|SECRET|ADMIN|PRIVATE)/,
+    );
+    const clientSide = files.filter((f) => CLIENT_PATH.test(f.rel));
+    const privilegedInClient = grepFiles(clientSide, /service[_-]?role[_-]?key/i);
+    // Deduped: a NEXT_PUBLIC_..._SERVICE_ROLE_KEY matches both rules, and the
+    // same line listed twice reads like two separate problems.
+    const all = [...new Set([...exposedByPrefix, ...privilegedInClient])];
     return all.length ? finding(5, 'finding', all) : finding(5, 'clean', []);
   },
   6(files) { // idempotency — webhook handlers with no dedup
@@ -141,12 +166,22 @@ const STATIC_ONLY_NOT_VERIFIED: Record<number, string> = {
 };
 
 /** Run the mechanical audit over a target repo, one finding per reason. */
+export const MAX_SCANNED_FILES = 4000;
+
 export function runMechanical(root: string): Finding[] {
-  const files = collectCodeFiles(root); // one walk, shared across every detector
-  return REASON_IDS.map((n) =>
-    DETECTORS[n]
+  const files = collectCodeFiles(root, { maxFiles: MAX_SCANNED_FILES }); // one walk, shared
+  // A walk that hit the cap searched only part of the repository, so "nothing
+  // found" means "nothing found in the part we looked at". Reporting that as
+  // clean is how a mid-size monorepo gets a clean bill of health on a key that
+  // is sitting in a file the scan never reached.
+  const truncated = files.length >= MAX_SCANNED_FILES;
+  const why = `the scan stopped at ${MAX_SCANNED_FILES} files, so the repository was only partly searched`;
+  return REASON_IDS.map((n) => {
+    const f = DETECTORS[n]
       ? DETECTORS[n](files, root)
-      : finding(n, 'not-verified', [], STATIC_ONLY_NOT_VERIFIED[n] || 'no mechanical check for this reason'));
+      : finding(n, 'not-verified', [], STATIC_ONLY_NOT_VERIFIED[n] || 'no mechanical check for this reason');
+    return truncated && f.status === 'clean' ? finding(n, 'not-verified', f.evidence, why) : f;
+  });
 }
 
 const MAX_MERGED_EVIDENCE = 12;
