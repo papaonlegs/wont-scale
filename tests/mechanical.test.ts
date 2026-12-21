@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import { runMechanical, reconcile, MAX_SCANNED_FILES } from '../scripts/lib/mechanical.ts';
 import { validateFinding } from '../scripts/lib/findings-schema.ts';
 import type { Finding } from '../scripts/lib/findings-schema.ts';
-import { plantedDefectRepo, cleanRepo, cleanup, write } from './helpers/fixtures.ts';
+import { plantedDefectRepo, cleanRepo, cleanup, write, makeTempRepo } from './helpers/fixtures.ts';
+import { join } from 'node:path';
 
 const toClean: string[] = [];
 after(() => toClean.forEach(cleanup));
+const by = (root: string): Map<number, Finding> => new Map(runMechanical(root).map((f) => [f.reason, f]));
+const tmp = (): string => { const d = makeTempRepo('wont-scale-mech-'); toClean.push(d); return d; };
 
 test('mechanical audit emits one valid finding per reason', () => {
   const root = plantedDefectRepo(); toClean.push(root);
@@ -152,4 +155,78 @@ test('hitting the file cap degrades every clean to not-verified', () => {
   const findings = runMechanical(root);
   assert.equal(findings.filter((f) => f.status === 'clean').length, 0,
     'nothing may be reported clean when the scan was truncated');
+});
+
+test('reason 6: a webhook with dedup is clean; one without fires', () => {
+  const dedup = tmp();
+  write(dedup, 'src/webhook.ts', 'stripe.webhooks.constructEvent(req);\n// ON CONFLICT (event_id) DO NOTHING\n');
+  assert.equal(by(dedup).get(6)!.status, 'clean', 'dedup present');
+  const bare = tmp();
+  write(bare, 'src/webhook.ts', 'stripe.webhooks.constructEvent(req); charge();\n');
+  assert.equal(by(bare).get(6)!.status, 'finding', 'no dedup');
+  const none = tmp();
+  write(none, 'src/index.ts', 'export const x = 1;\n');
+  assert.equal(by(none).get(6)!.status, 'clean', 'no webhook at all → nothing to dedup');
+});
+
+test('reason 8 cites console.log as telemetry when there is no error tracker', () => {
+  const root = tmp();
+  write(root, 'src/index.ts', 'console.log("user signed in", userId);\n');
+  const f = by(root).get(8)!;
+  assert.equal(f.status, 'finding');
+  assert.ok(f.evidence.some((e) => e.startsWith('src/index.ts')), 'points at the console.log line');
+});
+
+test('reason 9 clean when a metered API is paired with a rate limiter', () => {
+  const root = tmp();
+  write(root, 'package.json', JSON.stringify({ dependencies: { openai: '4', '@upstash/ratelimit': '1' } }));
+  write(root, 'src/ai.ts', 'import OpenAI from "openai";\nimport { Ratelimit } from "@upstash/ratelimit";\n');
+  assert.equal(by(root).get(9)!.status, 'clean');
+});
+
+test('an empty project yields ten valid findings and never throws', () => {
+  const root = tmp(); // no files at all
+  const findings = runMechanical(root);
+  assert.equal(findings.length, 10);
+  for (const f of findings) assert.equal(validateFinding(f).ok, true);
+  const m = new Map(findings.map((f) => [f.reason, f]));
+  assert.equal(m.get(10)!.status, 'finding', 'no README and no tests');
+  assert.equal(m.get(3)!.status, 'clean', 'no secrets to find');
+});
+
+test('a non-existent target is handled as an empty walk, not a crash', () => {
+  const findings = runMechanical(join(tmp(), 'does', 'not', 'exist'));
+  assert.equal(findings.length, 10);
+  for (const f of findings) assert.equal(validateFinding(f).ok, true);
+});
+
+test('a malformed package.json does not break the observability detector', () => {
+  const root = tmp();
+  write(root, 'package.json', '{ this is not valid json');
+  write(root, 'src/index.ts', 'export const x = 1;\n');
+  const f = by(root).get(8)!;
+  // readPkg swallows the parse error → treated as "no tracker"
+  assert.equal(f.status, 'finding');
+  assert.equal(validateFinding(f).ok, true);
+});
+
+test('reconcile caps merged evidence at the schema limit', () => {
+  const root = plantedDefectRepo(); toClean.push(root);
+  const mechanical = runMechanical(root);
+  const many = Array.from({ length: 20 }, (_, i) => `drive-evidence-${i}`);
+  const drive: Finding[] = [{ reason: 8, slug: 'observability', status: 'not-verified', severity: 'high', evidence: many, not_verified_reason: 'db unavailable' }];
+  const [r] = reconcile(drive, mechanical);
+  assert.equal(r.status, 'finding');
+  assert.ok(r.evidence.length <= 12, `evidence capped, got ${r.evidence.length}`);
+  assert.equal(validateFinding(r).ok, true);
+});
+
+test('test and spec files are discovered for the bus-factor check even without a README', () => {
+  const root = tmp();
+  write(root, 'src/thing.spec.js', 'describe("x", () => {});\n');
+  const f = by(root).get(10)!;
+  // a test exists but no README → still a finding, naming only the README gap
+  assert.equal(f.status, 'finding');
+  assert.ok(f.evidence.includes('no README.md'));
+  assert.ok(!f.evidence.includes('no test files found'), 'the spec file was counted');
 });

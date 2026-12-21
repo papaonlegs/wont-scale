@@ -21,9 +21,19 @@ const numberOf = (filename: string): number => Number(filename.slice(0, 2));
 
 /** Extract the body of a `## <heading>` section up to the next `## ` or EOF. */
 function section(text: string, heading: string): string {
-  const re = new RegExp(`^## ${heading}\\s*$([\\s\\S]*?)(?=^## |\\Z)`, 'm');
+  // The terminator is the next `## ` heading or end-of-input. `\Z` is NOT a
+  // JavaScript regex escape — it matches a literal "Z", which silently truncated
+  // any section whose body contained a capital Z (e.g. the `[A-Za-z0-9]` in a
+  // module's shell checks) and dropped a trailing section entirely. `(?![\s\S])`
+  // is the real end-of-input assertion and works alongside the `m` flag.
+  const re = new RegExp(`^## ${escapeRegExp(heading)}\\s*$([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'm');
   const m = text.match(re);
   return m ? m[1].trim() : '';
+}
+
+/** Escape a string for safe interpolation into a RegExp. */
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
 /** First fenced code block inside a section body, trimmed. */

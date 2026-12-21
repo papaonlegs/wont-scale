@@ -70,6 +70,7 @@ that scope came from the wizard. The config never expands scope beyond `$ARGUMEN
 
 Offer, don't push:
 - fix the top finding now;
-- install coding-time guardrails so the failures don't come back (`/scale-guardrails`
-  explains, or copy the Guardrail blocks from the modules into AGENTS.md / CLAUDE.md);
+- install coding-time guardrails so the failures don't come back: copy the Guardrail
+  blocks from the modules into AGENTS.md / CLAUDE.md, or generate a tool-specific
+  variant with `node dist/assemble.js --guardrails --tool <agents|cursor|copilot|windsurf>`;
 - re-run `/scale-audit` after fixes — the report diffs against the previous run.
