@@ -60,3 +60,23 @@ test('audit prompt embeds the module checks, the findings contract, and an injec
   // must not leak another module's checks
   assert.ok(!p.includes('pg_policies'), 'idempotency prompt should not carry authz SQL');
 });
+
+test('the Checks section is not truncated at a capital Z in the body (section regex regression)', () => {
+  // `\Z` is not a JS regex anchor; the old `section()` stopped at the first literal
+  // capital Z. Module 9's checks contain `[A-Za-z0-9]`, so its body was cut to a
+  // fraction of its real length and the reason-9 drive prompt lost most of its checks.
+  const m = parseModule('09-unit-economics.md');
+  assert.ok(m.checks.length > 3000, `reason 9 checks should be whole, got ${m.checks.length} chars`);
+  assert.match(m.checks, /sk_live_/, 'the secret-scan check line past the first capital Z is present');
+  // the whole module's checks flow into the drive prompt
+  const p = auditPrompt(m);
+  assert.ok(p.includes(m.checks), 'the full checks body reaches the prompt');
+  assert.match(p, /sk_live_/);
+});
+
+test('every module parses a multi-line Checks and Guardrail body, none collapsing to empty', () => {
+  for (const m of loadModules()) {
+    assert.ok(m.checks.includes('\n'), `module ${m.n} Checks spans multiple lines`);
+    assert.ok(m.guardrail.length > 0, `module ${m.n} Guardrail is non-empty`);
+  }
+});

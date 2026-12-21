@@ -103,12 +103,11 @@ answer them out loud.
 |-----------|-------|--------------|
 | `/scale-audit` skill | [skills/scale-audit](skills/scale-audit/SKILL.md) | Runs the checks, grades findings (Critical / High / Advisory), writes `WONT-SCALE-REPORT.md`, diffs against the last run. Scope it: `/scale-audit tier1`, `/scale-audit 4`. |
 | `/first-audit` skill | [skills/first-audit](skills/first-audit/SKILL.md) | The setup interview, inside Claude Code. |
-| Guardrail generator | [scripts/assemble.ts](scripts/assemble.ts) | One canonical snippet (`templates/AGENTS.snippet.md`) plus on-demand tool-specific variants — `node dist/assemble.js --guardrails --tool cursor`. All generated from the ten modules. |
 | `scale-auditor` agent | [agents/scale-auditor.md](agents/scale-auditor.md) | Read-only subagent for the full audit — delegate it and keep working. |
 | `scale-gatekeeper` agent | [agents/scale-gatekeeper.md](agents/scale-gatekeeper.md) | Reviews your working diff against the ten before you merge. PASS / WARN / BLOCK, evidence required. |
 | Audit session | [scripts/audit-session.ts](scripts/audit-session.ts) | The curl-installed session: detect, disclose, drive the AI CLI, report, consented fix. `--no-drive` runs the fast mechanical report. |
 | First-audit wizard | [scripts/first-audit.ts](scripts/first-audit.ts) | The scoping interview for plain terminals. No runtime dependencies, Node 18+. |
-| Guardrail generator | [scripts/assemble.ts](scripts/assemble.ts) | Everything the audit says is generated from the ten modules — guardrail variants, drive prompts, the reason index. One source of truth; edit the modules, run `--all`. |
+| Guardrail generator | [scripts/assemble.ts](scripts/assemble.ts) | One source of truth, all generated from the ten modules: the canonical `templates/AGENTS.snippet.md`, on-demand tool-specific variants (`node dist/assemble.js --guardrails --tool cursor`), the drive prompts, and the reason index. Edit the modules, run `--all`. |
 
 Two principles run through all of it. **Evidence first:** no finding without file:line
 or query output, and a check that couldn't run is reported as "not verified", never as
