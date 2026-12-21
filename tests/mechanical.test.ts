@@ -1,6 +1,6 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { runMechanical, reconcile } from '../scripts/lib/mechanical.ts';
+import { runMechanical, reconcile, MAX_SCANNED_FILES } from '../scripts/lib/mechanical.ts';
 import { validateFinding } from '../scripts/lib/findings-schema.ts';
 import type { Finding } from '../scripts/lib/findings-schema.ts';
 import { plantedDefectRepo, cleanRepo, cleanup, write } from './helpers/fixtures.ts';
@@ -83,4 +83,73 @@ test('reconcile keeps a mechanical finding when the drive says not-verified', ()
   assert.ok(r.evidence.includes('src/app/page.tsx:85: catch discards exception'), 'drive evidence carried');
   assert.ok(r.evidence.some((e) => e.startsWith('not run: no PostgreSQL')), 'what could not run is kept as evidence');
   assert.equal('not_verified_reason' in r, false);
+});
+
+// --- false positives on correct code ------------------------------------
+//
+// These two detectors fired **critical** on code that is right. A client opens
+// the named file, finds working code, and the engagement's credibility is gone
+// in the first minute — which costs more than the check was ever worth.
+
+test('jwt.sign with an expiry is not a finding; without one it is', () => {
+  const ok = cleanRepo(); toClean.push(ok);
+  write(ok, 'server/auth.ts',
+    "import jwt from 'jsonwebtoken';\n" +
+    "export const issue = (id: string) =>\n" +
+    "  jwt.sign({ sub: id }, process.env.JWT_SECRET!, { expiresIn: '15m' });\n");
+  const r3ok = runMechanical(ok).find((f) => f.reason === 3)!;
+  assert.notEqual(r3ok.status, 'finding', `correct jwt.sign flagged: ${JSON.stringify(r3ok.evidence)}`);
+
+  const bad = cleanRepo(); toClean.push(bad);
+  write(bad, 'server/auth.ts',
+    "import jwt from 'jsonwebtoken';\n" +
+    "export const issue = (id: string) => jwt.sign({ sub: id }, process.env.JWT_SECRET!);\n");
+  const r3bad = runMechanical(bad).find((f) => f.reason === 3)!;
+  assert.equal(r3bad.status, 'finding', 'a jwt.sign with no expiry must still be caught');
+});
+
+test('a jwt.sign in a test fixture is not a finding', () => {
+  const root = cleanRepo(); toClean.push(root);
+  write(root, 'src/__tests__/auth.test.ts', "jwt.sign({ sub: 'u' }, 'test-secret');\n");
+  const r3 = runMechanical(root).find((f) => f.reason === 3)!;
+  assert.notEqual(r3.status, 'finding', 'a test fixture signing a token is not a defect');
+});
+
+test('a service-role key used server-side is not a finding; exposed to the client it is', () => {
+  // The canonical CORRECT use: a server-only module reading the env var. Every
+  // Supabase app that uses the key properly used to get a critical finding.
+  const ok = cleanRepo(); toClean.push(ok);
+  write(ok, 'server/admin.ts', 'const key = process.env.SUPABASE_SERVICE_ROLE_KEY!;\n');
+  write(ok, 'app/api/admin/route.ts', 'const key = process.env.SUPABASE_SERVICE_ROLE_KEY!;\n');
+  const r5ok = runMechanical(ok).find((f) => f.reason === 5)!;
+  assert.notEqual(r5ok.status, 'finding', `server-side key flagged: ${JSON.stringify(r5ok.evidence)}`);
+
+  // Exposed through a public env prefix, which ships to the browser by definition.
+  const bad = cleanRepo(); toClean.push(bad);
+  write(bad, 'app/config.ts', 'export const k = process.env.NEXT_PUBLIC_SUPABASE_SERVICE_ROLE_KEY;\n');
+  const r5bad = runMechanical(bad).find((f) => f.reason === 5)!;
+  assert.equal(r5bad.status, 'finding', 'a privileged key behind a public prefix must be caught');
+  assert.equal(r5bad.evidence.length, new Set(r5bad.evidence).size, 'evidence must not repeat a line');
+});
+
+test('a service-role key in client-reachable code is a finding', () => {
+  const root = cleanRepo(); toClean.push(root);
+  write(root, 'src/components/Admin.tsx', 'const k = SUPABASE_SERVICE_ROLE_KEY;\n');
+  const r5 = runMechanical(root).find((f) => f.reason === 5)!;
+  assert.equal(r5.status, 'finding');
+});
+
+// --- a truncated scan is not a pass --------------------------------------
+
+test('hitting the file cap degrades every clean to not-verified', () => {
+  // The repo is larger than the cap, so the walk only saw part of it. Reporting
+  // "nothing found" as clean is how a mid-size monorepo gets a clean bill of
+  // health on a credential sitting in a file the scan never reached.
+  const root = cleanRepo(); toClean.push(root);
+  for (let i = 0; i < MAX_SCANNED_FILES + 50; i++) {
+    write(root, `src/f${i}.ts`, `export const x${i} = ${i};\n`);
+  }
+  const findings = runMechanical(root);
+  assert.equal(findings.filter((f) => f.status === 'clean').length, 0,
+    'nothing may be reported clean when the scan was truncated');
 });
