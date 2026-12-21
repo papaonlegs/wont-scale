@@ -153,3 +153,74 @@ test('with no terminal and WONT_SCALE_YES=1 it runs with --yes, having said what
   // can see what was agreed to.
   assert.match(all, /sending your code to the AI provider/);
 });
+
+test('the installer uses no test operators POSIX leaves undefined', () => {
+  // `[ -O file ]` is not in POSIX (ShellCheck SC3067). dash, bash and busybox
+  // all implement it, so it looks fine locally — but a shell that did not would
+  // make the test evaluate false and SKIP the cache-root ownership check in
+  // silence. A guard that fails open is worse than no guard, because the line
+  // is still there to read. Same class: -G, -ef, -nt, -ot.
+  const text = readFileSync(INSTALL, 'utf8');
+  // Comment lines are excluded: the comment above the fix quotes `[ -O ... ]`
+  // to say why it is not used, and an explanation of a rule should not trip it.
+  const code = text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n');
+  for (const op of ['-O', '-G', '-ef', '-nt', '-ot']) {
+    assert.ok(
+      !new RegExp(`\\[\\s+(!\\s+)?\\${op}\\s`).test(code),
+      `install.sh uses '[ ${op} ... ]', which POSIX does not define`,
+    );
+  }
+  // and the ownership check is still actually present, by the portable route
+  assert.match(text, /find "\$CACHE_ROOT" -prune -user "\$self_uid"/);
+});
+
+/** The installer with a real digest stamped in, so it gets past the release gate. */
+const stampedInstaller = (): string => {
+  const dir = mkdtempSync(join(tmpdir(), 'ws-own-'));
+  toClean.push(dir);
+  const f = join(dir, 'install.sh');
+  writeFileSync(f, readFileSync(INSTALL, 'utf8').replace('__WONT_SCALE_SHA256__', 'a'.repeat(64)));
+  return f;
+};
+
+/** A PATH shim whose `id -u` reports `uid`, so the cache root looks foreign (or not). */
+const idStub = (uid: string): string => {
+  const bin = mkdtempSync(join(tmpdir(), 'ws-bin-'));
+  toClean.push(bin);
+  const p = join(bin, 'id');
+  writeFileSync(p, `#!/bin/sh\n[ "$1" = "-u" ] && { echo ${uid}; exit 0; }\nexec /usr/bin/id "$@"\n`);
+  chmodSync(p, 0o755);
+  return bin;
+};
+
+test('a cache root owned by someone else is refused, not unpacked into', () => {
+  const script = stampedInstaller();
+  const tmp = mkdtempSync(join(tmpdir(), 'ws-tmpdir-'));
+  toClean.push(tmp);
+  // The real uid owns this directory, but `id -u` reports a different one — which
+  // is exactly the shape of "this cache root belongs to another user".
+  const bin = idStub('424242');
+  execFileSync('mkdir', ['-p', join(tmp, 'wont-scale-kit-424242')]);
+  const r = runSh(script, ['/tmp'], {
+    input: '',
+    env: { ...process.env, TMPDIR: tmp, PATH: `${bin}:${process.env.PATH}` },
+  });
+  assert.notEqual(r.status, 0, 'must refuse');
+  assert.match(r.stderr, /not owned by you/);
+});
+
+test('a cache root the caller does own is accepted (negative control)', () => {
+  const script = stampedInstaller();
+  const tmp = mkdtempSync(join(tmpdir(), 'ws-tmpdir-'));
+  toClean.push(tmp);
+  const realUid = execFileSync('id', ['-u'], { encoding: 'utf8' }).trim();
+  const bin = idStub(realUid);
+  execFileSync('mkdir', ['-p', join(tmp, `wont-scale-kit-${realUid}`)]);
+  const r = runSh(script, ['/tmp'], {
+    input: '',
+    env: { ...process.env, TMPDIR: tmp, PATH: `${bin}:${process.env.PATH}` },
+  });
+  // It goes on to fail at the download/digest step — that is fine and expected.
+  // What matters is that it did not stop at the ownership guard.
+  assert.ok(!/not owned by you/.test(r.stderr || ''), `guard misfired on an owned root: ${r.stderr}`);
+});

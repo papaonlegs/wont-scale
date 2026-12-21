@@ -61,7 +61,19 @@ main() {
   # KTD6/#15: refuse a symlinked or foreign-owned cache root — do not exec code
   # from a directory someone else could have planted.
   if [ -L "$CACHE_ROOT" ]; then die "cache root is a symlink; refusing: $CACHE_ROOT"; fi
-  if [ -e "$CACHE_ROOT" ] && [ ! -O "$CACHE_ROOT" ]; then die "cache root not owned by you; refusing: $CACHE_ROOT"; fi
+  # The ownership test is deliberately not `[ -O ... ]`. POSIX does not define
+  # -O (ShellCheck SC3067); dash, bash and busybox all happen to implement it,
+  # but a shell that did not would make the test evaluate false and skip the
+  # check in silence — a guard that fails open is worse than no guard, because
+  # it reads as present. POSIX find does define -user, and treats a decimal
+  # operand as a uid when no such user exists, so this works with a numeric id.
+  # -prune keeps it to the directory itself; find does not follow symlinks
+  # without -H/-L, and a symlinked root is already refused above.
+  self_uid="$(id -u 2>/dev/null)"
+  [ -n "$self_uid" ] || die "cannot determine your user id; refusing to unpack into $CACHE_ROOT"
+  if [ -e "$CACHE_ROOT" ] && [ -z "$(find "$CACHE_ROOT" -prune -user "$self_uid" 2>/dev/null)" ]; then
+    die "cache root not owned by you; refusing: $CACHE_ROOT"
+  fi
   mkdir -p "$CACHE_ROOT" 2>/dev/null || true
   chmod 700 "$CACHE_ROOT" 2>/dev/null || true
   KIT_DIR="$CACHE_ROOT/${WONT_SCALE_VERSION}"
