@@ -16,7 +16,7 @@
 set -eu
 
 # --- pinned release + embedded integrity anchor (KTD6) ----------------------
-WONT_SCALE_VERSION="v0.1.0"
+WONT_SCALE_VERSION="v0.1.1"
 WONT_SCALE_TARBALL_URL="https://github.com/papaonlegs/wont-scale/releases/download/${WONT_SCALE_VERSION}/wont-scale-${WONT_SCALE_VERSION}.tar.gz"
 # The expected tarball digest is written here at release time by scripts/release.ts.
 # A literal placeholder means an unreleased checkout; the script refuses to run.
