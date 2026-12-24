@@ -10,7 +10,9 @@ You are scoping a first audit of this project against the ten reasons vibe-coded
 fail at scale. The output is a plan sized to the project's actual stakes — a weekend
 prototype and an app moving real money must not get the same list.
 
-Target directory: `$ARGUMENTS` if given, else the project root.
+Target directory: `$ARGUMENTS` if given, else the project root. If your tool has no
+slash commands, take the directory from the user's request, and read `/scale-audit`
+below as "run the scale-audit skill".
 
 ## Step 1 — detect before asking
 
@@ -93,7 +95,7 @@ Batch 2 — architecture (skip any the detection already answered decisively):
 
 Offer exactly three, let the user choose:
 1. Run `/scale-audit` now with the new priorities.
-2. Install coding-time guardrails (copy the modules' Guardrail blocks into the
+2. Install coding-time guardrails (copy the Guardrail blocks from the scale-audit modules into the
    project's AGENTS.md / CLAUDE.md — create the file if absent, append a marked
    section if present; never overwrite existing content).
 3. Stop here — the plan stands alone.

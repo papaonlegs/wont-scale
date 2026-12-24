@@ -20,6 +20,9 @@ Resolve scope from `$ARGUMENTS`:
   `authorisation`, `trust-boundary`, `idempotency`, `statelessness`, `observability`,
   `unit-economics`, `bus-factor`) — that reason only.
 
+If your tool has no slash commands, or no argument was filled in above, take the scope
+from what the user asked for; if they named none, audit all ten.
+
 If `wont-scale.config.json` exists in the project root (written by `/first-audit`), read it:
 audit in its priority order, skip reasons it marks not-applicable, and note in the report
 that scope came from the wizard. The config never expands scope beyond `$ARGUMENTS`.
@@ -71,6 +74,6 @@ that scope came from the wizard. The config never expands scope beyond `$ARGUMEN
 Offer, don't push:
 - fix the top finding now;
 - install coding-time guardrails so the failures don't come back: copy the Guardrail
-  blocks from the modules into AGENTS.md / CLAUDE.md, or generate a tool-specific
-  variant with `node dist/assemble.js --guardrails --tool <agents|cursor|copilot|windsurf>`;
+  blocks from the modules into the project's AGENTS.md / CLAUDE.md, or the rules file
+  its AI tool reads. Append, never overwrite;
 - re-run `/scale-audit` after fixes — the report diffs against the previous run.
